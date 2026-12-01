@@ -3,15 +3,17 @@
 QR Code File Sharer – GUI
 """
 
-import socket
+from functools import partial
+from queue import Empty, SimpleQueue
 import threading
 import tkinter as tk
 import ipaddress
 import sys
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import ThreadingHTTPServer
+from qr_file_sharer import FileHandler, get_local_ip
 from pathlib import Path
 from tkinter import filedialog, messagebox
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import urlopen
 from datetime import datetime
 
@@ -51,7 +53,7 @@ TEXT_MED    = "#e6ecf8"
 TEXT_LO     = "#b8c5df"
 FONT_MONO   = "Consolas"
 APP_NAME    = "QR File Sharer"
-APP_VER     = "1.0.6"
+APP_VER     = "1.0.7"
 WIN_W, WIN_H = 1120, 820
 SIDEBAR_W    = 420
 
@@ -60,22 +62,12 @@ def resource_path(name: str) -> Path:
         return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / name
     return Path(__file__).resolve().parent / name
 
-def get_local_ip() -> str:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))
-        return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
-    finally:
-        s.close()
-
 def get_public_ip() -> str:
     for endpoint in ("https://api.ipify.org", "https://ifconfig.me/ip"):
         try:
             with urlopen(endpoint, timeout=8) as resp:
                 ip = resp.read().decode("utf-8", errors="replace").strip()
-            ipaddress.ip_address(ip)
+            ipaddress.IPv4Address(ip)
             return ip
         except Exception:
             pass
@@ -98,16 +90,16 @@ def ext_icon(ext: str) -> str:
         ".py":  "🐍", ".js":  "📜",  ".html": "🌐", ".csv": "📊",
     }.get(ext, "📄")
 
-def make_qr_pil(url: str, px: int = 260) -> Image.Image:
+def make_qr_pil(url: str) -> Image.Image:
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_H,
-        box_size=10, border=2,
+        box_size=8, border=4,
     )
     qr.add_data(url)
     qr.make(fit=True)
     img = qr.make_image(fill_color="#0d0f14", back_color="#f5f6fa").convert("RGBA")
-    return img.resize((px, px), Image.LANCZOS)
+    return img
 
 def make_placeholder_pil(px: int = 260) -> Image.Image:
     img = Image.new("RGBA", (px, px), (0, 0, 0, 0))
@@ -128,20 +120,6 @@ def make_placeholder_pil(px: int = 260) -> Image.Image:
             y = 115 + row * 10
             draw.ellipse([x, y, x + 3, y + 3], fill=dot_color)
     return img
-
-class FileHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, directory=None, log_cb=None, **kwargs):
-        self._log_cb = log_cb
-        super().__init__(*args, directory=directory, **kwargs)
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def do_GET(self):
-        if self._log_cb:
-            ts = datetime.now().strftime("%H:%M:%S")
-            self._log_cb(f"[{ts}]  {self.client_address[0]}  ->  GET {self.path}")
-        return super().do_GET()
 
 class StatusBadge(ctk.CTkFrame):
     def __init__(self, parent, **kw):
@@ -186,7 +164,8 @@ class App(ctk.CTk):
         self.srv_thread  = None
         self.cur_file: Path | None = None
         self._qr_img_ref = None
-        self._uploading = False
+        self._events = SimpleQueue()
+        self._qr_pil = None
         self._log_lines: list[str] = []
         self._log_window = None
         self._log_popup_text = None
@@ -196,6 +175,7 @@ class App(ctk.CTk):
 
         self._build()
         self._enable_file_drop()
+        self.after(80, self._poll_events)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _set_window_icon(self):
@@ -260,7 +240,7 @@ class App(ctk.CTk):
         self._dnd_enabled = False
 
     def _on_file_drop_enter(self, event=None):
-        if not self._uploading and not self._closing:
+        if self._share_kind.get() == 'Datei teilen' and not self._closing:
             self._drop.configure(border_color=ACCENT, fg_color=CARD_HOVER)
         return COPY
 
@@ -270,7 +250,7 @@ class App(ctk.CTk):
         return COPY
 
     def _on_file_drop(self, event):
-        if self._uploading or self._closing:
+        if self._share_kind.get() != 'Datei teilen' or self._closing:
             return COPY
 
         selected = None
@@ -317,7 +297,26 @@ class App(ctk.CTk):
         panel.grid(row=2, column=0, sticky="ew", padx=24)
         panel.grid_columnconfigure(0, weight=1)
 
-        SectionLabel(panel, "Datei").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        self._share_kind = ctk.StringVar(value="Datei teilen")
+        selector = ctk.CTkSegmentedButton(panel, values=["Datei teilen", "Weblink teilen"],
+                                          variable=self._share_kind, command=self._switch_kind)
+        selector.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self._web_panel = ctk.CTkFrame(panel, fg_color="transparent")
+        self._web_panel.grid(row=1, column=0, sticky="ew")
+        self._web_panel.grid_columnconfigure(0, weight=1)
+        SectionLabel(self._web_panel, "Webadresse").grid(row=0, column=0, sticky="w")
+        self._web_var = tk.StringVar()
+        self._web_entry = ctk.CTkEntry(self._web_panel, textvariable=self._web_var, height=40)
+        self._web_entry.grid(row=1, column=0, sticky="ew", pady=(4, 12))
+        self._web_entry.bind("<Return>", lambda event: self._generate_web())
+        self._web_var.trace_add("write", lambda *_: self._web_edited())
+        ctk.CTkButton(self._web_panel, text="QR-Code erzeugen", command=self._generate_web,
+                      height=44).grid(row=2, column=0, sticky="ew")
+        self._web_panel.grid_remove()
+        self._file_panel = ctk.CTkFrame(panel, fg_color="transparent")
+        self._file_panel.grid(row=1, column=0, sticky="ew")
+        panel = self._file_panel
+        panel.grid_columnconfigure(0, weight=1)
 
         self._drop = ctk.CTkFrame(panel, fg_color=CARD, corner_radius=14,
                                    border_width=2, border_color=BORDER,
@@ -496,8 +495,9 @@ class App(ctk.CTk):
         self._ph_img = ctk.CTkImage(light_image=ph_pil, dark_image=ph_pil, size=(320, 320))
         self._ph_lbl = ctk.CTkLabel(self._qr_inner, image=self._ph_img, text="")
         self._ph_lbl.pack(pady=(24, 8))
-        ctk.CTkLabel(self._qr_inner, text="Starte den Server um den QR-Code zu erzeugen",
-                     font=ctk.CTkFont(size=14), text_color=TEXT_LO).pack(pady=(0, 24))
+        self._ph_hint = ctk.CTkLabel(self._qr_inner, text="Starte den Server, um den QR-Code zu erzeugen.",
+                     font=ctk.CTkFont(size=14), text_color=TEXT_LO)
+        self._ph_hint.pack(pady=(0, 24))
 
         self._qr_outer = ctk.CTkFrame(qr_card, fg_color="transparent")
         self._qr_outer.grid(row=0, column=0, sticky="nsew")
@@ -539,7 +539,71 @@ class App(ctk.CTk):
         )
         self._copy_btn.grid(row=0, column=1)
 
+        self._save_btn = ctk.CTkButton(url_inner, text="PNG speichern", width=104, height=40,
+                                       command=self._save_qr, state="disabled")
+        self._save_btn.grid(row=0, column=2, padx=(8, 0))
+
+    def _switch_kind(self, kind):
+        self._stop_server()
+        if kind == "Weblink teilen":
+            self._file_panel.grid_remove()
+            self._web_panel.grid()
+            self._web_entry.focus_set()
+            self._ph_hint.configure(text="Gib eine Webadresse ein und erzeuge den QR-Code.")
+        else:
+            self._web_panel.grid_remove()
+            self._file_panel.grid()
+            self._ph_hint.configure(text="Starte den Server, um den QR-Code zu erzeugen.")
+
+    def _web_edited(self):
+        if self._qr_pil and self._web_var.get().strip() != self._url_var.get():
+            self._stop_server()
+
+    def _generate_web(self):
+        url = self._web_entry.get().strip()
+        try:
+            parts = urlsplit(url)
+            if (parts.scheme not in ("http", "https") or not parts.hostname
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                    or chr(92) in url):
+                raise ValueError
+            _ = parts.port
+        except ValueError:
+            self._stop_server()
+            messagebox.showwarning("Ungültige Webadresse", "Gib eine vollständige HTTP- oder HTTPS-Adresse ein.")
+            return
+        try:
+            self._show_qr(url)
+        except (qrcode.exceptions.DataOverflowError, ValueError):
+            self._stop_server()
+            messagebox.showwarning("Webadresse zu lang", "Diese Adresse passt nicht in einen QR-Code.")
+
+    def _show_qr(self, url):
+        image = make_qr_pil(url)
+        preview = image.resize((320, 320), Image.Resampling.NEAREST)
+        self._qr_img_ref = ctk.CTkImage(light_image=preview, dark_image=preview, size=(320, 320))
+        self._qr_lbl.configure(image=self._qr_img_ref)
+        self._qr_pil = image
+        self._qr_inner.grid_remove()
+        self._qr_outer.grid()
+        self._url_var.set(url)
+        self._save_btn.configure(state="normal")
+        self._scan_hint.configure(text="Mit Handy scannen →", text_color=SUCCESS)
+
+    def _save_qr(self):
+        if self._qr_pil is None:
+            return
+        path = filedialog.asksaveasfilename(title="QR-Code speichern", defaultextension=".png",
+                                            filetypes=[("PNG-Bild", "*.png")], initialfile="QR-Code.png")
+        if path:
+            try:
+                self._qr_pil.save(path, format="PNG")
+            except OSError as exc:
+                messagebox.showerror("Speichern fehlgeschlagen", str(exc))
+
     def _on_mode_change(self):
+        if self.server:
+            self._stop_server()
         mode = self._mode_var.get()
         if mode == "online":
             self._mode_hint.configure(
@@ -560,8 +624,6 @@ class App(ctk.CTk):
             self._bind_drop_clicks(child)
 
     def _browse_file(self, event=None):
-        if self._uploading:
-            return "break"
         path = filedialog.askopenfilename(title="Datei auswählen")
         if path:
             self._set_file(path)
@@ -569,6 +631,11 @@ class App(ctk.CTk):
 
     def _set_file(self, path: str):
         p = Path(path)
+        try:
+            size = p.stat().st_size
+        except OSError as exc:
+            messagebox.showerror("Datei nicht verfügbar", str(exc))
+            return
         self.cur_file = p
         if self.server or self._url_var.get():
             self._stop_server()
@@ -576,7 +643,7 @@ class App(ctk.CTk):
         icon = ext_icon(p.suffix.lower())
         self._file_icon.configure(text=icon)
         self._file_name.configure(text=p.name, text_color=TEXT_HI)
-        self._file_size.configure(text=fmt_size(p.stat().st_size))
+        self._file_size.configure(text=fmt_size(size))
         self._drop.configure(border_color=SUCCESS)
         self._drop_icon_lbl.configure(text=icon)
         self._drop_main_lbl.configure(text=p.name, text_color=SUCCESS)
@@ -584,8 +651,7 @@ class App(ctk.CTk):
         self._badge.set("Bereit", WARNING)
 
     def _drop_leave(self, event=None):
-        border = SUCCESS if (self.cur_file and self.server is None and self._drop_main_lbl.cget("text_color") == SUCCESS) \
-                         else (SUCCESS if self.cur_file else BORDER)
+        border = SUCCESS if self.cur_file else BORDER
         self._drop.configure(border_color=border, fg_color=CARD)
 
     def _copy_url(self):
@@ -697,17 +763,12 @@ class App(ctk.CTk):
             self.clipboard_append(text)
 
     def _start_server(self):
-        if self._uploading:
+        if self.server:
             return
-
-        if not self.cur_file or not self.cur_file.exists():
-            messagebox.showwarning("Hinweis", "Bitte eine Datei auswählen.")
+        if not self.cur_file or not self.cur_file.is_file():
+            messagebox.showwarning("Hinweis", "Bitte eine vorhandene Datei auswählen.")
             return
-
         mode = self._mode_var.get()
-        sdir = self.cur_file.parent
-        fname = self.cur_file.name
-        fstem = self.cur_file.stem
         port_s = self._port_var.get().strip()
 
         try:
@@ -718,64 +779,61 @@ class App(ctk.CTk):
             messagebox.showerror("Ungültiger Port", "Bitte eine Zahl zwischen 0 und 65535 eingeben.")
             return
 
-        factory = lambda *a, **kw: FileHandler(
-            *a, directory=str(sdir), log_cb=self._log_write, **kw
-        )
+        factory = partial(FileHandler, file_path=self.cur_file,
+                          log_cb=lambda line: self._events.put(("log", line)))
         try:
-            self.server = HTTPServer(("0.0.0.0", port), factory)
-        except OSError as e:
-            messagebox.showerror("Port belegt", str(e))
+            self.server = ThreadingHTTPServer(("0.0.0.0", port), factory)
+        except OSError as exc:
+            messagebox.showerror("Serverstart fehlgeschlagen", str(exc))
             return
 
-        real_port = self.server.server_port
+        self._start_btn.configure(state="disabled")
+        self._stop_btn.configure(state="normal")
         if mode == "online":
             self._badge.set("Ermittle öffentliche IP", WARNING)
-            self.update()
-            try:
-                ip = get_public_ip()
-            except Exception as e:
-                self.server.server_close()
-                self.server = None
-                messagebox.showerror("IP nicht gefunden", str(e))
-                return
-            url = f"http://{ip}:{real_port}/{quote(fname)}"
-            self._log_write(f"[{datetime.now().strftime('%H:%M:%S')}]  Öffentliche IP {ip}:{real_port}")
-            self._log_write("  Hinweis: Router/Firewall müssen diesen Port zu diesem PC weiterleiten.")
+            threading.Thread(target=self._lookup_ip, args=(self.server,), daemon=True).start()
         else:
-            ip = get_local_ip()
-            url = f"http://{ip}:{real_port}/{quote(fname)}"
-            self._log_write(f"[{datetime.now().strftime('%H:%M:%S')}]  Lokaler Server auf Port {real_port}")
+            self._finish_share(get_local_ip())
 
-        self._finish_share(mode, url, sdir, fstem, fname, ip=ip, real_port=real_port)
-
-    def _finish_share(self, mode: str, url: str, sdir: Path, fstem: str, fname: str, ip: str | None = None, real_port: int | None = None):
-        self._badge.set("Generiere QR …", WARNING)
-        self.update()
-
+    def _lookup_ip(self, server):
         try:
-            pil = make_qr_pil(url, px=320)
-            tk_img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(320, 320))
-            self._qr_lbl.configure(image=tk_img)
-            self._qr_lbl.image = tk_img
-            self._qr_img_ref = tk_img
+            result = get_public_ip()
+        except RuntimeError as exc:
+            result = exc
+        self._events.put(("ip", (server, result)))
 
-            self._qr_inner.grid_remove()
-            self._qr_outer.grid()
-
-        except Exception as e:
-            messagebox.showerror("QR-Fehler", str(e))
-            if self.server:
-                self.server.shutdown()
-                self.server = None
+    def _poll_events(self):
+        if self._closing:
             return
+        for _ in range(64):
+            try:
+                kind, data = self._events.get_nowait()
+            except Empty:
+                break
+            if kind == "log":
+                self._log_write(data)
+            else:
+                server, result = data
+                if server is self.server:
+                    if isinstance(result, Exception):
+                        self._stop_server()
+                        messagebox.showerror("IP nicht gefunden", str(result))
+                    else:
+                        self._finish_share(result)
+        self.after(80, self._poll_events)
 
-        self._url_var.set(url)
-        if ip is not None and real_port is not None:
-            prefix = "WLAN" if mode == "local" else "Internet"
-            self._badge.set(f"{prefix}  {ip}:{real_port}", SUCCESS)
-        else:
-            self._badge.set("Online", SUCCESS)
-        self._scan_hint.configure(text="← Jetzt scannen!", text_color=SUCCESS)
+    def _finish_share(self, ip):
+        real_port = self.server.server_port
+        url = f"http://{ip}:{real_port}/{quote(self.cur_file.name)}"
+        try:
+            size = self.cur_file.stat().st_size
+            self._show_qr(url)
+        except Exception as exc:
+            self._stop_server()
+            messagebox.showerror("Freigabe fehlgeschlagen", str(exc))
+            return
+        prefix = "WLAN" if self._mode_var.get() == "local" else "Internet"
+        self._badge.set(f"{prefix}  {ip}:{real_port}", SUCCESS)
         self._start_btn.configure(state="disabled")
         self._stop_btn.configure(state="normal",
                                   fg_color=STOP_BG, hover_color=STOP_HOVER,
@@ -783,20 +841,19 @@ class App(ctk.CTk):
         self._drop.configure(border_color=SUCCESS)
 
         self._log_write(f"  URL   {url}")
-        self._log_write(f"  Datei {fname}  ({fmt_size(self.cur_file.stat().st_size)})")
+        self._log_write(f"  Datei {self.cur_file.name}  ({fmt_size(size)})")
         self._log_write("  Warte auf Verbindungen …\n")
 
         if self.server:
-            self.srv_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.srv_thread = threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True)
             self.srv_thread.start()
 
     def _stop_server(self, update_ui: bool = True):
-        if self._uploading:
-            return
-
+        was_sharing = self.server is not None
         if self.server:
             try:
-                self.server.shutdown()
+                if self.srv_thread and self.srv_thread.is_alive():
+                    self.server.shutdown()
             except Exception:
                 pass
             try:
@@ -816,6 +873,8 @@ class App(ctk.CTk):
             self._qr_outer.grid_remove()
             self._qr_inner.grid()
 
+            self._qr_pil = None
+            self._save_btn.configure(state="disabled")
             self._url_var.set("")
             self._badge.set("Offline", TEXT_LO)
             self._scan_hint.configure(text="Mit Handy scannen ->", text_color=TEXT_LO)
@@ -823,7 +882,8 @@ class App(ctk.CTk):
             self._stop_btn.configure(state="disabled",
                                       fg_color=SECONDARY, hover_color=SECONDARY_HOVER,
                                       border_color=BORDER, text_color=TEXT_HI)
-            self._log_write(f"[{datetime.now().strftime('%H:%M:%S')}]  Server gestoppt\n")
+            if was_sharing:
+                self._log_write(f"[{datetime.now().strftime('%H:%M:%S')}]  Server gestoppt\n")
         except tk.TclError:
             pass
 

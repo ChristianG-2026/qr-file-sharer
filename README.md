@@ -6,6 +6,7 @@ The app starts a tiny HTTP server on your computer and shows a QR code that poin
 
 ## Features
 
+- **Weblink teilen** turns an HTTP or HTTPS address into a QR code without starting a server. Select **PNG speichern** to export the image.
 - GUI for selecting a file and generating a QR code
 - Local WLAN sharing via your local IP
 - Optional public-IP mode for internet sharing
@@ -52,7 +53,7 @@ For people outside your WLAN to access the file, your router and Windows Firewal
 
 ## Notes
 
-- Keep the app open while sharing. Closing it stops the server.
+- Keep the app open while sharing a local file. Closing it stops the server.
 - Anyone who can access the generated URL can download the selected file.
 - The generated QR code is shown in the app only and is not saved automatically.
 
